@@ -43,3 +43,22 @@ set_export_limit:
           max: 120
           unit_of_measurement: s
           mode: box
+
+set_battery_discharge_cap:
+  name: Set battery discharge cap
+  description: Apply and verify a watt limit from Auto or an existing charge/discharge limit mode.
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          integration: fronius_modbus
+          domain: select
+    watts:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 30000
+          unit_of_measurement: W
+          mode: box

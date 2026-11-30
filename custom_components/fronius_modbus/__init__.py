@@ -86,6 +86,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: HubConfigEntry) -> bool:
                                vol.Optional("restore_after", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=120))}),
         )
 
+    if not hass.services.has_service(DOMAIN, "set_battery_discharge_cap"):
+        async def set_battery_discharge_cap(call: ServiceCall) -> None:
+            from homeassistant.helpers import entity_registry as er
+
+            entity = er.async_get(hass).async_get(call.data["entity_id"])
+            target = hass.config_entries.async_get_entry(entity.config_entry_id) if entity and entity.config_entry_id else None
+            if target is None or target.domain != DOMAIN or target.state is not ConfigEntryState.LOADED:
+                raise HomeAssistantError("Fronius integration is not loaded")
+            await target.runtime_data.set_battery_discharge_cap(call.data["watts"])
+
+        hass.services.async_register(
+            DOMAIN, "set_battery_discharge_cap", set_battery_discharge_cap,
+            schema=vol.Schema({vol.Required("entity_id"): str,
+                               vol.Required("watts"): vol.All(vol.Coerce(int), vol.Range(min=0))}),
+        )
+
     name = entry.data[CONF_NAME]
     host = entry.data[CONF_HOST]
     port = entry.data[CONF_PORT]

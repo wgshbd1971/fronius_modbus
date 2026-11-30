@@ -399,6 +399,33 @@ class Hub:
         return config
 
     @toggle_busy
+    async def set_battery_discharge_cap(self, watts: int) -> None:
+        """Apply the cap before enabling limit mode and verify real Modbus registers."""
+        if not self.storage_configured or not self.max_discharge_rate_w:
+            raise RuntimeError("Battery storage control is unavailable")
+        if type(watts) is not int or not 0 <= watts <= self.max_discharge_rate_w:
+            raise ValueError("Battery discharge cap is outside the configured range")
+        client = self._client
+        if not await client.read_inverter_storage_data():
+            raise RuntimeError("Battery control registers are unavailable")
+        mode = client.storage_extended_control_mode
+        if mode not in (0, 3, 6):
+            raise RuntimeError("Another battery control mode is active")
+        expected_rate = round(watts / self.max_discharge_rate_w * 100 * 100)
+        if mode == 0:
+            await client.set_charge_rate(100)
+        await client.set_discharge_rate_w(watts)
+        if not await client.read_inverter_storage_data() or self.data["storage_discharge_rate_raw"] != expected_rate:
+            raise RuntimeError("Battery discharge cap readback failed")
+        if mode == 0:
+            await client.set_storage_control_mode(3)
+            if not await client.read_inverter_storage_data():
+                raise RuntimeError("Battery discharge limit mode could not be read back")
+        if self.data["storage_mode_raw"] != 3 or self.data["storage_discharge_rate_raw"] != expected_rate:
+            raise RuntimeError("Battery discharge limit mode could not be verified")
+        self._notify_entities()
+
+    @toggle_busy
     async def set_mode(self, mode):
         if mode == 0:
             await self._client.set_auto_mode()
