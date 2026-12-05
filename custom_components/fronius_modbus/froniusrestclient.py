@@ -28,6 +28,20 @@ class FroniusRestAuthenticationError(FroniusRestError):
     """Fronius REST authentication failed."""
 
 
+def soft_export_limit_w(config: dict[str, Any]) -> float:
+    """Read the soft export ceiling in watts from either API layout."""
+    try:
+        active_power = config["exportLimits"]["activePower"]
+        value = (
+            active_power["exportLimit"]
+            if "exportLimit" in active_power
+            else active_power["softLimit"]["powerLimit"]
+        )
+        return float(value)
+    except (KeyError, TypeError, ValueError) as err:
+        raise FroniusRestError("Soft export limit is missing or invalid") from err
+
+
 class FroniusRestClient:
     """Access the GEN24 local configuration API using its digest variant."""
 
@@ -210,11 +224,15 @@ class FroniusRestClient:
         """Set and verify the native Smart Meter-following soft export limit."""
         if watts < 0:
             raise ValueError("Export limit cannot be negative")
-        payload = {
-            "exportLimits": {
-                "activePower": {"softLimit": {"powerLimit": int(watts)}}
-            }
-        }
+        before = await self.async_get_power_limits()
+        soft_export_limit_w(before)
+        if "exportLimit" in before["exportLimits"]["activePower"]:
+            key = "exportLimit"
+            active_power = {key: int(watts)}
+        else:
+            key = "powerLimit"
+            active_power = {"softLimit": {key: int(watts)}}
+        payload = {"exportLimits": {"activePower": active_power}}
         result = await self._request("POST", POWER_LIMITS_PATH, payload)
         failures = (
             result.get("errors", [])
@@ -222,14 +240,12 @@ class FroniusRestClient:
             + result.get("validationErrors", [])
             + result.get("writeFailure", [])
         )
-        if failures or "powerLimit" not in result.get("writeSuccess", []):
+        if failures or key not in result.get("writeSuccess", []):
             raise FroniusRestError(f"Export-limit write failed: {result}")
 
         config = await self.async_get_power_limits()
-        actual = config["exportLimits"]["activePower"]["softLimit"][
-            "powerLimit"
-        ]
-        if int(actual) != int(watts):
+        actual = soft_export_limit_w(config)
+        if actual != int(watts):
             raise FroniusRestError(
                 f"Export-limit verification failed: expected {watts}, got {actual}"
             )

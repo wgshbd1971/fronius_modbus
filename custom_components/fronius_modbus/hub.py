@@ -16,7 +16,7 @@ from homeassistant.core import HomeAssistant
 from aiohttp import ClientError, ClientSession
 
 from .froniusmodbusclient import FroniusModbusClient
-from .froniusrestclient import FroniusRestClient, FroniusRestError
+from .froniusrestclient import FroniusRestClient, FroniusRestError, soft_export_limit_w
 
 from .const import (
     DOMAIN,
@@ -340,12 +340,13 @@ class Hub:
             and self._normal_export_limit_w > 0
         )
 
-    async def _refresh_rest_export_limit(self):
+    async def _refresh_rest_export_limit(self, config=None):
         """Refresh native feed-in-limit state from the local REST API."""
-        config = await self._rest_client.async_get_power_limits()
+        if config is None:
+            config = await self._rest_client.async_get_power_limits()
         active_power = config["exportLimits"]["activePower"]
         soft_limit = active_power["softLimit"]
-        current_limit = int(soft_limit["powerLimit"])
+        current_limit = int(soft_export_limit_w(config))
         reference = int(config["visualization"]["wattPeakReferenceValue"])
         self.data["rest_export_active"] = bool(active_power["activated"])
         self.data["rest_export_soft_enabled"] = bool(soft_limit["enabled"])
@@ -371,8 +372,8 @@ class Hub:
         if expected_limit is not None and current != expected_limit:
             return False  # Another owner changed the limit; do not overwrite it.
         if current != watts:
-            await self._rest_client.async_set_soft_export_limit(watts)
-            await self._refresh_rest_export_limit()
+            config = await self._rest_client.async_set_soft_export_limit(watts)
+            await self._refresh_rest_export_limit(config)
             self._notify_entities()
         return True
 
@@ -497,14 +498,7 @@ class Hub:
             raise RuntimeError("Native REST export-limit control is unavailable")
         target = 0 if enabled else int(self._normal_export_limit_w)
         config = await self._rest_client.async_set_soft_export_limit(target)
-        active_power = config["exportLimits"]["activePower"]
-        self.data["rest_export_active"] = bool(active_power["activated"])
-        self.data["rest_export_soft_enabled"] = bool(
-            active_power["softLimit"]["enabled"]
-        )
-        self.data["rest_export_limit_w"] = int(
-            active_power["softLimit"]["powerLimit"]
-        )
+        await self._refresh_rest_export_limit(config)
         self._notify_entities()
 
     @toggle_busy

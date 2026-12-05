@@ -2,6 +2,7 @@
 import ast,asyncio,copy,types,unittest
 from pathlib import Path
 from unittest.mock import AsyncMock,Mock,patch
+from test_control_ownership import rest
 ROOT=Path(__file__).resolve().parents[1]/'custom_components/fronius_modbus'
 def functions(file,names,globals):
  tree=ast.parse((ROOT/file).read_text());nodes=[]
@@ -16,9 +17,56 @@ class Wire:
  async def async_get_power_limits(self):return {'exportLimits':{'activePower':{'activated':True,'softLimit':{'enabled':True,'powerLimit':self.limit}}},'visualization':{'wattPeakReferenceValue':10000}}
  async def async_set_soft_export_limit(self,watts):self.writes.append(watts);self.limit=watts;return await self.async_get_power_limits()
 def hub(limit=0,normal=10000):
- n=functions('hub.py',{'_refresh_rest_export_limit','set_export_limit'},{});h=types.SimpleNamespace(data={},_normal_export_limit_w=normal,_rest_client=Wire(limit),rest_export_control_configured=True,_notify_entities=Mock())
- for k in ['_refresh_rest_export_limit','set_export_limit']:setattr(h,k,types.MethodType(n[k],h))
+ names={'_refresh_rest_export_limit','set_export_limit','set_zero_export_enabled'}
+ n=functions('hub.py',names,{'soft_export_limit_w':rest.soft_export_limit_w});h=types.SimpleNamespace(data={},_normal_export_limit_w=normal,_rest_client=Wire(limit),rest_export_control_configured=True,_notify_entities=Mock())
+ for k in names:setattr(h,k,types.MethodType(n[k],h))
  return h
+
+
+class ExportSchemaTests(unittest.IsolatedAsyncioTestCase):
+ @staticmethod
+ def config(active_limit):
+  return {
+   'exportLimits': {'activePower': {'activated': True, **active_limit}},
+   'visualization': {'wattPeakReferenceValue': 10000},
+  }
+
+ async def test_zero_export_and_restore_use_matching_schema(self):
+  for key in ('exportLimit', 'powerLimit'):
+   with self.subTest(key=key):
+    def active_limit(watts):
+     if key == 'exportLimit':
+      return {'exportLimit': watts, 'softLimit': {'enabled': True}}
+     return {'softLimit': {'enabled': True, 'powerLimit': watts}}
+
+    h = hub(7000, normal=None)
+    client = rest.FroniusRestClient(None, 'example.invalid', 'unused', 'unused')
+    h._rest_client = client
+    normal, zero = (self.config(active_limit(watts)) for watts in (7000, 0))
+    client.async_get_power_limits = AsyncMock(side_effect=[normal, normal, zero, zero, normal])
+    client._request = AsyncMock(return_value={'writeSuccess': [key]})
+    await h._refresh_rest_export_limit()
+    await h.set_zero_export_enabled(True)
+    self.assertEqual(h.data['rest_export_limit_w'], 0)
+    await h.set_zero_export_enabled(False)
+    self.assertEqual(h.data['rest_export_limit_w'], 7000)
+    self.assertEqual(h.data['rest_export_normal_limit_w'], 7000)
+    for call, watts in zip(client._request.await_args_list, (0, 7000)):
+     payload = {'exportLimits': {'activePower': (
+      {key: watts} if key == 'exportLimit' else {'softLimit': {key: watts}}
+     )}}
+     self.assertEqual(call.args, ('POST', rest.POWER_LIMITS_PATH, payload))
+    self.assertEqual(client._request.await_count, 2)
+
+ async def test_acknowledged_write_requires_matching_readback(self):
+  client = rest.FroniusRestClient(None, 'example.invalid', 'unused', 'unused')
+  client.async_get_power_limits = AsyncMock(
+   return_value=self.config({'exportLimit': 10000, 'softLimit': {'enabled': True}}),
+  )
+  client._request = AsyncMock(return_value={'writeSuccess': ['exportLimit']})
+  with self.assertRaisesRegex(rest.FroniusRestError, 'verification failed'):
+   await client.async_set_soft_export_limit(0)
+
 class LimitTests(unittest.IsolatedAsyncioTestCase):
  async def test_temporary_positive_readback_does_not_replace_normal_limit(self):
   h=hub();self.assertTrue(await h.set_export_limit(100));await h._refresh_rest_export_limit()
