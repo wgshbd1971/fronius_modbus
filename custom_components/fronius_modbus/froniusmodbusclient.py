@@ -1,10 +1,9 @@
-#import os, sys; sys.path.append(os.path.dirname(os.path.realpath(__file__)))
-
 """BYD Battery Box Class"""
 
 import asyncio
+import time
+from .storage_control import STORAGE_MODES, STORAGE_RATES, observed_storage_mode, storage_rate_watts
 import logging
-from typing import Optional, Literal
 from .extmodbusclient import ExtModbusClient
 import requests
 
@@ -34,7 +33,7 @@ from .froniusmodbusclient_const import (
 #    CONNECTION_STATUS,
     WMAX_LIM_ENA_ADDRESS,
     WMAX_LIM_PCT_ADDRESS,
-    CONN_CONTROL_ADDRESS,
+    IMMEDIATE_CONTROL_DATA_ADDRESS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -64,6 +63,10 @@ class FroniusModbusClient(ExtModbusClient):
         self._inverter_frequency_lower_bound = self._grid_frequency - 5
         self._inverter_frequency_upper_bound = self._grid_frequency + 5
 
+        # Fronius GEN24 int+SF currently reports -2, but SunSpec requires
+        # clients to read and apply the scale factor rather than assume it.
+        self.wmax_limit_pct_sf = None
+
         self.data = {}
 
     async def init_data(self):
@@ -72,10 +75,10 @@ class FroniusModbusClient(ExtModbusClient):
             result = await self.read_device_info_data(prefix='i_', unit_id=self._inverter_unit_id)
         except Exception as e:
             _LOGGER.error(f"Error reading inverter info {self._host}:{self._port} unit id: {self._inverter_unit_id}", exc_info=True)
-            raise Exception(f"Error reading inverter info unit id: {self._inverter_unit_id}")
+            raise ConnectionError(f"Error reading inverter info unit id: {self._inverter_unit_id}")
         if result == False:
             _LOGGER.error(f"Empty inverter info {self._host}:{self._port} unit id: {self._inverter_unit_id}")
-            raise Exception(f"Empty inverter info unit id: {self._inverter_unit_id}")
+            raise ConnectionError(f"Empty inverter info unit id: {self._inverter_unit_id}")
 
         try:
             if await self.read_mppt_data():
@@ -101,13 +104,29 @@ class FroniusModbusClient(ExtModbusClient):
             except Exception as e:
                 _LOGGER.error(f"Error reading meter info unit id: {unit_id}", exc_info=True)
 
-        if await self.read_inverter_nameplate_data() == False:
-            _LOGGER.error(f"Error reading nameplate data", exc_info=True)
+        if not await self.read_inverter_nameplate_data():
+            raise ConnectionError("Inverter nameplate unavailable")
+
+        # Read the inverter rating and current control state before entities are
+        # created. This supplies the correct range and initial state for the
+        # manual solar-output controls.
+        if await self.read_inverter_model_settings_data() == False:
+            _LOGGER.error("Error reading initial inverter model settings")
+        if await self.read_inverter_controls_data() == False:
+            _LOGGER.error("Error reading initial inverter controls")
+
+        # Populate storage controls before Home Assistant creates number entities.
+        # Without this initial read, controls such as minimum reserve do not yet
+        # exist in self.data and raise a KeyError during platform setup.
+        if self.storage_configured:
+            try:
+                if await self.read_inverter_storage_data() == False:
+                    _LOGGER.error("Error reading initial storage data")
+            except Exception:
+                _LOGGER.error("Error reading initial storage data", exc_info=True)
 
         _LOGGER.debug(f"Init done. data: {self.data}")
 
-        #await self.set_active_power_control_enabled(True)
-        #await self.set_pv_limit_pct(10.0)
 
         return True
     
@@ -119,7 +138,7 @@ class FroniusModbusClient(ExtModbusClient):
         url = f"http://{self._host}/solar_api/v1/GetStorageRealtimeData.cgi"
 
         try:
-            response = requests.get(url)
+            response = requests.get(url, timeout=10)
 
             if response.status_code == 200:
                 data = response.json()
@@ -214,7 +233,7 @@ class FroniusModbusClient(ExtModbusClient):
         self.data["line_frequency"] = self.calculate_value(Hz, Hz_SF, 2, 0, 100)
         self.data["acenergy"] = self.calculate_value(WH, WH_SF) 
         #self.data["status"] = INVERTER_STATUS[St]
-        self.data["statusvendor"] = FRONIUS_INVERTER_STATUS[StVnd]
+        self.data["statusvendor"] = FRONIUS_INVERTER_STATUS.get(StVnd, f'Unknown ({StVnd})')
         self.data["statusvendor_id"] = StVnd
         #self.data["events1"] = self.bitmask_to_string(EvtVnd1,INVERTER_EVENTS,default='None',bits=32)  
         self.data["events2"] = self.bitmask_to_string(EvtVnd2,INVERTER_EVENTS,default='None',bits=32)  
@@ -264,9 +283,9 @@ class FroniusModbusClient(ExtModbusClient):
 
         StActCtl = self._client.convert_from_registers(regs[33:35], data_type = self._client.DATATYPE.UINT32)
         
-        self.data['pv_connection'] = CONNECTION_STATUS_CONDENSED[PVConn]
-        self.data['storage_connection'] = CONNECTION_STATUS_CONDENSED[StorConn] 
-        self.data['ecp_connection'] = ECP_CONNECTION_STATUS[ECPConn]
+        self.data['pv_connection'] = CONNECTION_STATUS_CONDENSED.get(PVConn, f'Unknown ({PVConn})')
+        self.data['storage_connection'] = CONNECTION_STATUS_CONDENSED.get(StorConn, f'Unknown ({StorConn})')
+        self.data['ecp_connection'] = ECP_CONNECTION_STATUS.get(ECPConn, f'Unknown ({ECPConn})')
         self.data['inverter_controls'] = self.bitmask_to_string(StActCtl, INVERTER_CONTROLS, 'Normal')  
 
         return True
@@ -291,28 +310,43 @@ class FroniusModbusClient(ExtModbusClient):
         return True
 
     async def read_inverter_controls_data(self):
-        regs = await self.get_registers(unit_id=self._inverter_unit_id, address=40229, count=24)
+        regs = await self.get_registers(
+            unit_id=self._inverter_unit_id,
+            address=IMMEDIATE_CONTROL_DATA_ADDRESS,
+            count=24,
+        )
         if regs is None:
             return False
 
         Conn = self._client.convert_from_registers(regs[2:3], data_type = self._client.DATATYPE.UINT16)
-        ActPwrMod = self._client.convert_from_registers(regs[6:7], data_type=self._client.DATATYPE.UINT16)
+        WMaxLimPct = self._client.convert_from_registers(regs[3:4], data_type=self._client.DATATYPE.UINT16)
         WMaxLim_Ena = self._client.convert_from_registers(regs[7:8], data_type = self._client.DATATYPE.UINT16)
-        WMaxLimPct = self._client.convert_from_registers(regs[8:9], data_type=self._client.DATATYPE.UINT16)
         OutPFSet_Ena = self._client.convert_from_registers(regs[12:13], data_type = self._client.DATATYPE.UINT16)
         VArPct_Ena = self._client.convert_from_registers(regs[20:21], data_type = self._client.DATATYPE.INT16)
-
-        self.data['Conn'] = CONTROL_STATUS[Conn]
-        self.data['ActPwrMod'] = ActPwrMod
-        self.data['WMaxLim_Ena'] = CONTROL_STATUS[WMaxLim_Ena]
-        self.data['WMaxLimPct'] = WMaxLimPct / 100.0
-        self.data['OutPFSet_Ena'] = CONTROL_STATUS[OutPFSet_Ena]
-        self.data['VArPct_Ena'] = CONTROL_STATUS[VArPct_Ena]
-
-        _LOGGER.debug(
-            "DER Active Power Mode: ActPwrMod=%s (raw)", 
-            ActPwrMod
+        WMaxLimPct_SF = self._client.convert_from_registers(
+            regs[21:22], data_type=self._client.DATATYPE.INT16
         )
+
+        # A uint16 register must be able to represent the full 0–100% range.
+        if not -2 <= WMaxLimPct_SF <= 0:
+            _LOGGER.error(
+                "Unsupported WMaxLimPct scale factor: %s", WMaxLimPct_SF
+            )
+            return False
+
+        limit_pct = self.calculate_value(WMaxLimPct, WMaxLimPct_SF, 2, 0, 100)
+        if limit_pct is None:
+            return False
+        self.wmax_limit_pct_sf = WMaxLimPct_SF
+
+        self.data['Conn'] = CONTROL_STATUS.get(Conn, f'Unknown ({Conn})')
+        self.data['WMaxLim_Ena'] = CONTROL_STATUS.get(WMaxLim_Ena, f'Unknown ({WMaxLim_Ena})')
+        self.data['WMaxLimPct'] = limit_pct
+        max_power = self.data.get('max_power')
+        if max_power is not None:
+            self.data['pv_output_limit_w'] = round(max_power * limit_pct / 100.0)
+        self.data['OutPFSet_Ena'] = CONTROL_STATUS.get(OutPFSet_Ena, f'Unknown ({OutPFSet_Ena})')
+        self.data['VArPct_Ena'] = CONTROL_STATUS.get(VArPct_Ena, f'Unknown ({VArPct_Ena})')
 
         _LOGGER.debug("PV limit: Ena=%s Pct=%s", self.data.get('WMaxLim_Ena'), self.data.get('WMaxLimPct'))
         
@@ -440,56 +474,19 @@ class FroniusModbusClient(ExtModbusClient):
         self.data['WChaGra'] = self.calculate_value(WChaGra, 0, 0)
         self.data['WDisChaGra'] = self.calculate_value(WDisChaGra, 0, 0)
 
-        control_mode = self.data.get('control_mode')
-        if control_mode is None or control_mode != STORAGE_CONTROL_MODE.get(storage_control_mode):
-            if discharge_power >= 0:
-                self.data['discharge_limit'] = discharge_power / 100.0 
-                self.data['grid_charge_power'] = 0
-            else: 
-                self.data['grid_charge_power'] = (discharge_power * -1) / 100.0 
-                self.data['discharge_limit'] = 0
-            if charge_power >= 0:
-                self.data['charge_limit'] = charge_power / 100.0 
-                self.data['grid_discharge_power'] = 0
-            else: 
-                self.data['grid_discharge_power'] = (charge_power * -1) / 100.0 
-                self.data['charge_limit'] = 0
-
-            self.data['control_mode'] = STORAGE_CONTROL_MODE.get(storage_control_mode)
-
-        # set extended storage control mode at startup
-        ext_control_mode = self.data.get('ext_control_mode')
-        if ext_control_mode is None:
-            if storage_control_mode == 0:
-                ext_control_mode = 0
-            elif storage_control_mode in [1,3] and charge_power == 0:
-                ext_control_mode = 7
-            elif storage_control_mode == 1:
-                ext_control_mode = 1
-            elif storage_control_mode in [2,3] and discharge_power < 0:
-                ext_control_mode = 4
-            elif storage_control_mode in [2,3] and charge_power < 0:
-                ext_control_mode = 5
-            elif storage_control_mode in [2,3] and discharge_power == 0:
-                ext_control_mode = 6
-            elif storage_control_mode == 2:
-                ext_control_mode = 2
-            elif storage_control_mode == 3:
-                ext_control_mode = 3
-            self.data['ext_control_mode'] = STORAGE_EXT_CONTROL_MODE[ext_control_mode]
-            self.storage_extended_control_mode = ext_control_mode
-
-        if ext_control_mode == 7:
-            soc = self.data.get('soc')
-            if storage_control_mode == 2 and soc == 100:
-                _LOGGER.error(f'Calibration hit 100%, start discharge')
-                self.change_settings(1, 0, 100, 0)
-            elif storage_control_mode == 3 and soc <= 5: 
-                _LOGGER.error(f'Calibration hit 5%, return to auto mode')
-                self.set_auto_mode()
-                self.set_minimum_reserve(30)
-                self.data['ext_control_mode'] = STORAGE_EXT_CONTROL_MODE[0]
-                self.storage_extended_control_mode = 0
+        self.data['discharge_limit'] = max(0, storage_rate_watts(discharge_power, max_charge))
+        self.data['charge_limit'] = max(0, storage_rate_watts(charge_power, max_charge))
+        self.data['grid_charge_power'] = max(0, -storage_rate_watts(discharge_power, max_charge))
+        self.data['grid_discharge_power'] = max(0, -storage_rate_watts(charge_power, max_charge))
+        self.data['control_mode'] = STORAGE_CONTROL_MODE.get(storage_control_mode)
+        observed = observed_storage_mode(storage_control_mode, charge_power, discharge_power,
+                                         self.storage_extended_control_mode)
+        self.data['ext_control_mode'] = STORAGE_EXT_CONTROL_MODE.get(observed)
+        self.storage_extended_control_mode = observed
+        self.data['storage_mode_raw'] = storage_control_mode
+        self.data['storage_charge_rate_raw'] = charge_power
+        self.data['storage_discharge_rate_raw'] = discharge_power
+        self.data['storage_readback_unix'] = time.time()
 
         return True
 
@@ -527,6 +524,7 @@ class FroniusModbusClient(ExtModbusClient):
         self.data[meter_prefix + "power"] = acpower
 
         if meter_prefix == 'm1_':
+            self.data['load'] = None
             inverter_acpower = self.data.get('acpower')
             if not acpower is None and not inverter_acpower is None:
                 if self.is_numeric(acpower) and self.is_numeric(inverter_acpower):
@@ -561,190 +559,212 @@ class FroniusModbusClient(ExtModbusClient):
 
         return True
 
-    async def set_storage_control_mode(self, mode: int):
-        if not mode in [0,1,2,3]:
-            _LOGGER.error(f'Attempted to set to unsupported storage control mode. Value: {mode}')
+    async def _read_storage(self):
+        if not await self.read_inverter_storage_data():
+            raise RuntimeError("Battery register read failed")
+        return (self.data["storage_mode_raw"], self.data["storage_charge_rate_raw"],
+                self.data["storage_discharge_rate_raw"])
+
+    async def _write_storage(self, address, raw):
+        await self.write_registers(unit_id=self._inverter_unit_id, address=address,
+                                   payload=[raw & 0xffff])
+
+    async def set_storage_control_mode(self, mode):
+        if mode not in range(4):
+            raise ValueError("Invalid storage mode")
+        await self._write_storage(STORAGE_CONTROL_MODE_ADDRESS, mode)
+
+    async def set_minimum_reserve(self, value):
+        if not 5 <= value <= 100:
+            raise ValueError("Reserve must be between 5 and 100 percent")
+        await self._read_storage()
+        if self.data["minimum_reserve"] != value:
+            await self._write_storage(MINIMUM_RESERVE_ADDRESS, round(value * 100))
+            await self._read_storage()
+            if self.data["minimum_reserve"] != value:
+                raise RuntimeError("Battery reserve readback failed")
+
+    def _rate(self, watts):
+        base = self.data["max_charge"]
+        if not 0 < base < 65535 or not 0 <= watts <= base:
+            raise ValueError("Power outside battery register range")
+        return round(watts * 10000 / base)
+
+    async def set_discharge_rate_w(self, watts):
+        await self._write_storage(DISCHARGE_RATE_ADDRESS, self._rate(watts))
+
+    async def set_charge_rate(self, percent):
+        if not 0 <= percent <= 100:
+            raise ValueError("Invalid charge ceiling")
+        await self._write_storage(CHARGE_RATE_ADDRESS, round(percent * 100))
+
+    async def set_storage_power(self, key, watts):
+        modes, direction, sign = STORAGE_RATES[key]
+        before = await self._read_storage()
+        if self.storage_extended_control_mode not in modes:
+            raise RuntimeError("Battery mode changed before power command")
+        index, address = ((1, CHARGE_RATE_ADDRESS) if direction == "charge"
+                          else (2, DISCHARGE_RATE_ADDRESS))
+        raw = sign * self._rate(watts)
+        if before[index] == raw:
             return
-        await self.write_registers(unit_id=self._inverter_unit_id, address=STORAGE_CONTROL_MODE_ADDRESS, payload=[mode])
+        await self._write_storage(address, raw)
+        expected = list(before)
+        expected[index] = raw
+        if await self._read_storage() != tuple(expected):
+            raise RuntimeError("Battery power or mode readback failed")
 
-    async def set_minimum_reserve(self, minimum_reserve: float):
-        if minimum_reserve < 5:
-            _LOGGER.error(f'Attempted to set minimum reserve below 5%. Value: {minimum_reserve}')
-            return
-        minimum_reserve = round(minimum_reserve * 100)
-        await self.write_registers(unit_id=self._inverter_unit_id, address=MINIMUM_RESERVE_ADDRESS, payload=[minimum_reserve])
-
-    async def set_discharge_rate_w(self, discharge_rate_w):
-        if discharge_rate_w > self.max_discharge_rate_w:
-            discharge_rate = 100
-        elif discharge_rate_w < self.max_discharge_rate_w * -1:
-            discharge_rate = -100
-        else:
-            discharge_rate = discharge_rate_w / self.max_discharge_rate_w * 100
-        await self.set_discharge_rate(discharge_rate)
-
-    async def set_discharge_rate(self, discharge_rate):
-        if discharge_rate < 0:
-            discharge_rate = int(65536 + (discharge_rate * 100))
-        else:
-            discharge_rate = int(round(discharge_rate * 100))
-        await self.write_registers(unit_id=self._inverter_unit_id, address=DISCHARGE_RATE_ADDRESS, payload=[discharge_rate])
-
-    async def set_charge_rate_w(self, charge_rate_w):
-        if charge_rate_w > self.max_charge_rate_w:
-            charge_rate = 100
-        elif charge_rate_w < self.max_charge_rate_w * -1:
-            charge_rate = -100
-        else:
-            charge_rate = charge_rate_w / self.max_charge_rate_w * 100
-        await self.set_charge_rate(charge_rate)
-
-    async def set_grid_charge_power(self, value):
-        if self.storage_extended_control_mode == 4:
-            await self.set_discharge_rate_w(value * -1)
-            self.data['grid_charge_power'] = value
-        else:
-            return
-
-    async def set_grid_discharge_power(self, value):
-        if self.storage_extended_control_mode == 5:
-            await self.set_charge_rate_w(value * -1)
-            self.data['grid_discharge_power'] = value
-        else:
-            return
-        
-    async def set_charge_limit(self, value):
-        if self.storage_extended_control_mode in [1,3,6]:
-            # only change when charge limit is used
-            await self.set_charge_rate_w(value * -1)
-            self.data['charge_limit'] = value
-        elif self.storage_extended_control_mode in [4,5,7]:
-            return
-        elif self.storage_extended_control_mode in [0,2]:
-            return
-
-    async def set_discharge_limit(self, value):
-        if self.storage_extended_control_mode in [2,3,7]:
-            # only change when discharge limit is used
-            await self.set_discharge_rate_w(value)
-            self.data['discharge_limit'] = value
-        elif self.storage_extended_control_mode in [4,5,6]:
-            return
-        elif self.storage_extended_control_mode in [0,1]:
-            return
-
-    async def set_charge_rate(self, charge_rate):
-        if charge_rate < 0:
-            charge_rate =  int(65536 + (charge_rate * 100))
-        else:
-            charge_rate = int(round(charge_rate * 100))
-        await self.write_registers(unit_id=self._inverter_unit_id, address=CHARGE_RATE_ADDRESS, payload=[charge_rate])
-
-    async def change_settings(self, mode, charge_limit, discharge_limit, grid_charge_power=0, grid_discharge_power=0, minimum_reserve=None):
-        await self.set_storage_control_mode(mode)
-        await self.set_charge_rate(charge_limit)
-        await self.set_discharge_rate(discharge_limit)
-        self.data['charge_limit'] = charge_limit
-        if self.storage_extended_control_mode == 4:
-            self.data['discharge_limit'] = 0
-        else:
-            self.data['discharge_limit'] = discharge_limit
-        if self.storage_extended_control_mode == 5:
-            self.data['charge_limit'] = 0
-        else:
-            self.data['charge_limit'] = charge_limit
-        self.data['grid_charge_power'] = grid_charge_power
-        self.data['grid_discharge_power'] = grid_discharge_power
-        if not minimum_reserve is None:
-            await self.set_minimum_reserve(minimum_reserve)
-        
-    async def restore_defaults(self):
-        await self.change_settings(mode=0, charge_limit=100, discharge_limit=100, minimum_reserve=7)
-        _LOGGER.info(f"restored defaults")
-
-    async def set_auto_mode(self):
-        await self.change_settings(mode=0, charge_limit=100, discharge_limit=100)
-        self.storage_extended_control_mode = 0
-        _LOGGER.info(f"Auto mode")
-
-    async def set_charge_mode(self):
-        await self.change_settings(mode=1, charge_limit=100, discharge_limit=100)
-        self.storage_extended_control_mode = 1
-        _LOGGER.info(f"Set charge mode")
-  
-    async def set_discharge_mode(self):
-        await self.change_settings(mode=2, charge_limit=100, discharge_limit=100)
-        self.storage_extended_control_mode = 2
-        _LOGGER.info(f"Set discharge mode")
-
-    async def set_charge_discharge_mode(self):
-        await self.change_settings(mode=3, charge_limit=100, discharge_limit=100)
-        self.storage_extended_control_mode = 3
-        _LOGGER.info(f"Set charge/discharge mode.")
-
-    async def set_grid_charge_mode(self):
-        grid_charge_power = 0
-        discharge_rate = grid_charge_power * -1
-        await self.change_settings(mode=2, charge_limit=100, discharge_limit=discharge_rate, grid_charge_power=grid_charge_power)
-        self.storage_extended_control_mode = 4
-        _LOGGER.info(f"Forced charging at {grid_charge_power}")
-
-    async def set_grid_discharge_mode(self):
-        grid_discharge_power = 0
-        charge_rate = grid_discharge_power * -1
-        await self.change_settings(mode=1, charge_limit=charge_rate, discharge_limit=100, grid_discharge_power=grid_discharge_power)
-        self.storage_extended_control_mode = 5
-        _LOGGER.info(f"Forced discharging to grid {grid_discharge_power}")
-
-    async def set_block_discharge_mode(self):
-        charge_rate = 100
-        await self.change_settings(mode=3, charge_limit=charge_rate, discharge_limit=0)
-        self.storage_extended_control_mode = 6
-        _LOGGER.info(f"blocked discharging")
-
-    async def set_block_charge_mode(self):
-        discharge_rate = 100
-        await self.change_settings(mode=3, charge_limit=0, discharge_limit=discharge_rate)
-        self.storage_extended_control_mode = 7
-        _LOGGER.info(f"Block charging at {discharge_rate}")
-
-    async def set_calibrate_mode(self):
-        await self.change_settings(mode=2, charge_limit=100, discharge_limit=-100, grid_charge_power=100)
-        self.storage_extended_control_mode = 8
-        _LOGGER.info(f"Auto mode")
+    async def set_mode(self, mode):
+        if mode not in STORAGE_MODES:
+            raise ValueError("Unsupported battery mode")
+        current, charge, discharge = await self._read_storage()
+        target, new_charge, new_discharge = STORAGE_MODES[mode]
+        # Release forced power first when returning to automatic operation.
+        if current and not target:
+            await self.set_storage_control_mode(0)
+        if charge != new_charge:
+            await self._write_storage(CHARGE_RATE_ADDRESS, new_charge)
+        if discharge != new_discharge:
+            await self._write_storage(DISCHARGE_RATE_ADDRESS, new_discharge)
+        if target and current != target:
+            if (charge, discharge) != (new_charge, new_discharge):
+                if await self._read_storage() != (current, new_charge, new_discharge):
+                    raise RuntimeError("Battery limits not confirmed before mode change")
+            await self.set_storage_control_mode(target)
+        # Zero grid power and a block have identical registers. Preserve the
+        # requested label only when subsequent readback confirms those bits.
+        previous = self.storage_extended_control_mode
+        self.storage_extended_control_mode = mode
+        try:
+            actual = await self._read_storage()
+        except (Exception, asyncio.CancelledError):
+            self.storage_extended_control_mode = previous
+            raise
+        if actual != STORAGE_MODES[mode]:
+            raise RuntimeError("Battery mode readback failed")
 
     async def set_pv_limit_enabled(self, enabled: bool):
         """Enable or disable inverter active power (PV) limiting."""
+        if not await self.read_inverter_controls_data():
+            raise RuntimeError("Unable to read inverter output controls before write")
+        pct = self.data.get('WMaxLimPct', 100.0)
+        raw_pct = self._pv_pct_to_raw(pct)
+
+        # GEN24 applies this control reliably only when WMaxLimPct and
+        # WMaxLim_Ena arrive as distinct FC16 commands. A combined five-register
+        # write is acknowledged and reflected in Model 123 but does not curtail
+        # output on the tested firmware.
         await self.write_registers(
             unit_id=self._inverter_unit_id,
             address=WMAX_LIM_ENA_ADDRESS,
             payload=[1 if enabled else 0],
         )
+        await self._verify_pv_limit(raw_pct, enabled)
 
     async def set_pv_limit_pct(self, pct: float):
         """Set inverter active power limit as a percentage (0–100)."""
+        if not await self.read_inverter_controls_data():
+            raise RuntimeError("Unable to read inverter output controls before write")
         pct = max(0.0, min(100.0, pct))
+        raw_pct = self._pv_pct_to_raw(pct)
+        enabled = self.data.get('WMaxLim_Ena') == CONTROL_STATUS[1]
+
+        # Retrigger an active limit around the new setpoint. Keeping the
+        # operations separate, with a short gap, reproduces the sequence that
+        # physically curtailed the inverter during the live regression test.
+        if enabled:
+            await self.write_registers(
+                unit_id=self._inverter_unit_id,
+                address=WMAX_LIM_ENA_ADDRESS,
+                payload=[0],
+            )
+            await asyncio.sleep(1)
+
         await self.write_registers(
             unit_id=self._inverter_unit_id,
             address=WMAX_LIM_PCT_ADDRESS,
-            payload=[int(pct * 100)],
+            payload=[raw_pct],
         )
-        self.data['WMaxLimPct'] = pct
+        await asyncio.sleep(1)
+
+        if enabled:
+            await self.write_registers(
+                unit_id=self._inverter_unit_id,
+                address=WMAX_LIM_ENA_ADDRESS,
+                payload=[1],
+            )
+        await self._verify_pv_limit(raw_pct, enabled)
+
+    async def set_pv_output_limit_w(self, watts: float):
+        """Set the inverter output limit in watts, relative to nameplate power."""
+        max_power = self.data.get('max_power')
+        if not max_power or max_power <= 0:
+            raise ValueError("Inverter maximum power is unavailable")
+        watts = max(0.0, min(float(max_power), float(watts)))
+        await self.set_pv_limit_pct(watts / max_power * 100.0)
+
+    async def _verify_pv_limit(self, expected_raw_pct: int, expected_enabled: bool):
+        """Read back the active-power controls after a write."""
+        await asyncio.sleep(0.2)
+        regs = await self.get_registers(
+            unit_id=self._inverter_unit_id,
+            address=WMAX_LIM_PCT_ADDRESS,
+            count=5,
+        )
+        if regs is None:
+            raise RuntimeError("Unable to verify inverter output limit")
+        actual_raw_pct = regs[0]
+        actual_enabled = regs[4] == 1
+        if actual_raw_pct != expected_raw_pct or actual_enabled != expected_enabled:
+            raise RuntimeError(
+                "Inverter output limit verification failed: "
+                f"expected pct={expected_raw_pct} enabled={expected_enabled}, "
+                f"received pct={actual_raw_pct} enabled={regs[4]}"
+            )
+        actual_pct = self._pv_raw_to_pct(actual_raw_pct)
+        self.data['WMaxLimPct'] = actual_pct
+        self.data['WMaxLim_Ena'] = CONTROL_STATUS[1 if actual_enabled else 0]
+        max_power = self.data.get('max_power')
+        if max_power is not None:
+            self.data['pv_output_limit_w'] = round(
+                max_power * actual_pct / 100.0
+            )
+
+    def _pv_pct_to_raw(self, pct: float) -> int:
+        """Convert a percentage to the inverter's scaled register value."""
+        if self.wmax_limit_pct_sf is None:
+            raise RuntimeError("Inverter output-limit scale factor is unavailable")
+        raw_pct = round(
+            max(0.0, min(100.0, pct)) / 10**self.wmax_limit_pct_sf
+        )
+        if not 0 <= raw_pct <= 65534:
+            raise ValueError(f"Scaled inverter output limit is invalid: {raw_pct}")
+        return raw_pct
+
+    def _pv_raw_to_pct(self, raw_pct: int) -> float:
+        """Convert the inverter's scaled register value to a percentage."""
+        if self.wmax_limit_pct_sf is None:
+            raise RuntimeError("Inverter output-limit scale factor is unavailable")
+        return round(raw_pct * 10**self.wmax_limit_pct_sf, 2)
 
     async def set_inverter_control_enabled(self, enabled: bool):
-        """Enable SunSpec inverter control block."""
+        """Put the inverter into grid-feed operation or fail-safe standby."""
+        revert_seconds = 0 if enabled else 900
         await self.write_registers(
             unit_id=self._inverter_unit_id,
-            address=CONN_CONTROL_ADDRESS,
-            payload=[1 if enabled else 0],
+            address=IMMEDIATE_CONTROL_DATA_ADDRESS,
+            payload=[0, revert_seconds, 1 if enabled else 0],
         )
+        await asyncio.sleep(0.2)
+        if not await self.read_inverter_controls_data():
+            raise RuntimeError("Unable to verify inverter connection control")
+        expected = CONTROL_STATUS[1 if enabled else 0]
+        if self.data.get('Conn') != expected:
+            raise RuntimeError(
+                "Inverter connection control verification failed: "
+                f"expected {expected}, received {self.data.get('Conn')}"
+            )
 
     async def set_active_power_control_enabled(self, enabled: bool):
-        value = 1 if enabled else 0
-        _LOGGER.warning(f"Setting active power control = {value}")
-
-        await self.write_registers(
-            unit_id=self._inverter_unit_id,
-            address=40229 + 7,  # WMaxLim_Ena offset (already confirmed)
-            payload=[value],
-        )
+        """Compatibility alias for active-power limit enablement."""
+        await self.set_pv_limit_enabled(enabled)

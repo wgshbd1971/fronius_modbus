@@ -1,18 +1,16 @@
 import logging
-from typing import Optional, Dict, Any
 
 from .const import (
     STORAGE_NUMBER_TYPES,
     ENTITY_PREFIX,
 )
 
-from homeassistant.core import callback
-from homeassistant.const import CONF_NAME
 from homeassistant.components.number import (
     NumberEntity,
 )
 
 from .hub import Hub
+from .storage_control import STORAGE_RATES
 from .base import FroniusModbusBaseEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -21,6 +19,41 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> None:
     hub:Hub = config_entry.runtime_data
 
     entities = []
+
+    if hub.pv_control_configured:
+        entities.extend(
+            [
+                FroniusModbusNumber(
+                    ENTITY_PREFIX,
+                    hub,
+                    hub.device_info_inverter,
+                    "Solar output limit percentage",
+                    "WMaxLimPct",
+                    min=0,
+                    max=100,
+                    unit="%",
+                    mode="box",
+                    native_step=0.01,
+                ),
+                FroniusModbusNumber(
+                    ENTITY_PREFIX,
+                    hub,
+                    hub.device_info_inverter,
+                    "Solar output limit",
+                    "pv_output_limit_w",
+                    min=0,
+                    max=hub.data["max_power"],
+                    unit="W",
+                    mode="box",
+                    native_step=10,
+                ),
+            ]
+        )
+    else:
+        _LOGGER.warning(
+            "Solar output controls are unavailable because the inverter did not "
+            "expose a valid SunSpec immediate-control block"
+        )
 
     if hub.storage_configured:
 
@@ -48,8 +81,6 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> None:
             entities.append(number)
 
     async_add_entities(entities)
-    return True
-
 class FroniusModbusNumber(FroniusModbusBaseEntity, NumberEntity):
     """Representation of a Battery Storage Modbus number."""
 
@@ -57,33 +88,19 @@ class FroniusModbusNumber(FroniusModbusBaseEntity, NumberEntity):
     def native_value(self) -> float | None:
         """Return the current value in watts."""
 
-        if self._key == "discharge_limit":
-            value = self._hub.data[self._key]
-            max_rate = self._hub.max_discharge_rate_w or 10000
-            # Only convert when value is percent (Fronius reports 0–100)
-            return round(value / 100.0 * max_rate, 0) if value <= 100 else value
-
-        if self._key == "charge_limit":
-            value = self._hub.data[self._key]
-            max_rate = self._hub.max_charge_rate_w or 10000
-            # Only convert when value is percent (Fronius reports 0–100)
-            return round(value / 100.0 * max_rate, 0) if value <= 100 else value
-
-        return self._hub.data[self._key]
+        return self._hub.data.get(self._key)
 
     async def async_set_native_value(self, value: float) -> None:
         """Change the selected value."""
 
         if self._key == 'minimum_reserve':
             await self._hub.set_minimum_reserve(value)
-        elif self._key == 'charge_limit':
-            await self._hub.set_charge_limit(value)
-        elif self._key == 'discharge_limit':
-            await self._hub.set_discharge_limit(value)
-        elif self._key == 'grid_charge_power':
-            await self._hub.set_grid_charge_power(value)
-        elif self._key == 'grid_discharge_power':
-            await self._hub.set_grid_discharge_power(value)
+        elif self._key in STORAGE_RATES:
+            await self._hub.set_storage_power(self._key, value)
+        elif self._key == 'pv_output_limit_w':
+            await self._hub.set_pv_output_limit_w(value)
+        elif self._key == 'WMaxLimPct':
+            await self._hub.set_pv_limit_pct(value)
 
         #_LOGGER.debug(f"Number {self._key} set to {value}")
         self.async_write_ha_state()
@@ -92,14 +109,7 @@ class FroniusModbusNumber(FroniusModbusBaseEntity, NumberEntity):
     def available(self) -> bool:
         """Return depending on mode."""
         if self._key == 'minimum_reserve':
-            return True
-        if self._key == 'charge_limit' and self._hub.storage_extended_control_mode in [1,3,6]:
-            return True
-        if self._key == 'discharge_limit' and self._hub.storage_extended_control_mode in [2,3,7]:
-            return True
-        if self._key == 'grid_charge_power' and self._hub.storage_extended_control_mode in [4]:
-            return True
-        if self._key == 'grid_discharge_power' and self._hub.storage_extended_control_mode in [5]:
-            return True
-        return False
-
+            return self._hub.available("soc")
+        if self._key in ('pv_output_limit_w', 'WMaxLimPct'):
+            return self._hub.available("Conn") and self._hub.pv_control_configured
+        return self._hub.available("soc") and self._hub.storage_extended_control_mode in STORAGE_RATES[self._key][0]
