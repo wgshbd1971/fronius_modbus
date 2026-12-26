@@ -412,7 +412,10 @@ class Hub:
         mode = client.storage_extended_control_mode
         if mode not in (0, 3, 6):
             raise RuntimeError("Another battery control mode is active")
-        expected_rate = round(watts / self.max_discharge_rate_w * 100 * 100)
+        base = self.data["max_charge"]
+        if not 0 < base < 65535 or watts > base:
+            raise ValueError("Invalid battery power reference")
+        expected_rate = round(watts * 10000 / base)
         if mode == 0:
             await client.set_charge_rate(100)
         await client.set_discharge_rate_w(watts)
@@ -428,44 +431,18 @@ class Hub:
 
     @toggle_busy
     async def set_mode(self, mode):
-        if mode == 0:
-            await self._client.set_auto_mode()
-        elif mode == 1:
-            await self._client.set_charge_mode()
-        elif mode == 2:
-            await self._client.set_discharge_mode()
-        elif mode == 3:
-            await self._client.set_charge_discharge_mode()
-        elif mode == 4:
-            await self._client.set_grid_charge_mode()
-        elif mode == 5:
-            await self._client.set_grid_discharge_mode()
-        elif mode == 6:
-            await self._client.set_block_discharge_mode()
-        elif mode == 7:
-            await self._client.set_block_charge_mode()
-        elif mode == 8:
-            await self._client.set_calibrate_mode()
+        await self._client.set_mode(mode)
+        self._notify_entities()
 
     @toggle_busy
     async def set_minimum_reserve(self, value):
         await self._client.set_minimum_reserve(value)
+        self._notify_entities()
 
     @toggle_busy
-    async def set_charge_limit(self, value):
-        await self._client.set_charge_limit(value)
-
-    @toggle_busy
-    async def set_discharge_limit(self, value):
-        await self._client.set_discharge_limit(value)
-
-    @toggle_busy
-    async def set_grid_charge_power(self, value):
-        await self._client.set_grid_charge_power(value)
-           
-    @toggle_busy
-    async def set_grid_discharge_power(self, value):
-        await self._client.set_grid_discharge_power(value)
+    async def set_storage_power(self, key, value):
+        await self._client.set_storage_power(key, value)
+        self._notify_entities()
 
     @toggle_busy
     async def set_pv_output_limit_w(self, value):

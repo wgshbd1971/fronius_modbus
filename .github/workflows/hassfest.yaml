@@ -17,4 +17,8 @@ jobs:
       - uses: "actions/checkout@v5"
       - name: Compile integration Python
         run: python -m compileall -q custom_components/fronius_modbus
+      - name: Run offline control tests
+        run: |
+          python -m pip install aiohttp
+          python -m unittest discover -s tests
       - uses: home-assistant/actions/hassfest@master

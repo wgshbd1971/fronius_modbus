@@ -9,7 +9,7 @@ from test_export_allowance import functions
 class DischargeCapTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         cap = functions('hub.py', {'set_battery_discharge_cap'}, {})['set_battery_discharge_cap']
-        self.data = {'storage_mode_raw': 0, 'storage_discharge_rate_raw': 10000}
+        self.data = {'max_charge': 10000, 'storage_mode_raw': 0, 'storage_discharge_rate_raw': 10000}
         self.writes = []
         self.client = types.SimpleNamespace(storage_extended_control_mode=0)
         self.client.read_inverter_storage_data = AsyncMock(return_value=True)

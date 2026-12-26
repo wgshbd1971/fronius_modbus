@@ -2,7 +2,7 @@
 
 import asyncio
 import time
-from .storage_control import observed_storage_mode, storage_rate_watts
+from .storage_control import STORAGE_MODES, STORAGE_RATES, observed_storage_mode, storage_rate_watts
 import logging
 from .extmodbusclient import ExtModbusClient
 import requests
@@ -490,18 +490,6 @@ class FroniusModbusClient(ExtModbusClient):
         self.data['storage_discharge_rate_raw'] = discharge_power
         self.data['storage_readback_unix'] = time.time()
 
-        if self.storage_extended_control_mode == 8:
-            soc = self.data.get('soc')
-            if storage_control_mode == 2 and soc == 100:
-                _LOGGER.error(f'Calibration hit 100%, start discharge')
-                await self.change_settings(1, 0, 100, 0)
-            elif storage_control_mode == 3 and soc <= 5: 
-                _LOGGER.error(f'Calibration hit 5%, return to auto mode')
-                await self.set_auto_mode()
-                await self.set_minimum_reserve(30)
-                self.data['ext_control_mode'] = STORAGE_EXT_CONTROL_MODE[0]
-                self.storage_extended_control_mode = 0
-
         return True
 
     async def read_meter_data(self, meter_prefix, unit_id):
@@ -572,157 +560,89 @@ class FroniusModbusClient(ExtModbusClient):
 
         return True
 
-    async def set_storage_control_mode(self, mode: int):
-        if not mode in [0,1,2,3]:
-            _LOGGER.error(f'Attempted to set to unsupported storage control mode. Value: {mode}')
+    async def _read_storage(self):
+        if not await self.read_inverter_storage_data():
+            raise RuntimeError("Battery register read failed")
+        return (self.data["storage_mode_raw"], self.data["storage_charge_rate_raw"],
+                self.data["storage_discharge_rate_raw"])
+
+    async def _write_storage(self, address, raw):
+        await self.write_registers(unit_id=self._inverter_unit_id, address=address,
+                                   payload=[raw & 0xffff])
+
+    async def set_storage_control_mode(self, mode):
+        if mode not in range(4):
+            raise ValueError("Invalid storage mode")
+        await self._write_storage(STORAGE_CONTROL_MODE_ADDRESS, mode)
+
+    async def set_minimum_reserve(self, value):
+        if not 5 <= value <= 100:
+            raise ValueError("Reserve must be between 5 and 100 percent")
+        await self._read_storage()
+        if self.data["minimum_reserve"] != value:
+            await self._write_storage(MINIMUM_RESERVE_ADDRESS, round(value * 100))
+            await self._read_storage()
+            if self.data["minimum_reserve"] != value:
+                raise RuntimeError("Battery reserve readback failed")
+
+    def _rate(self, watts):
+        base = self.data["max_charge"]
+        if not 0 < base < 65535 or not 0 <= watts <= base:
+            raise ValueError("Power outside battery register range")
+        return round(watts * 10000 / base)
+
+    async def set_discharge_rate_w(self, watts):
+        await self._write_storage(DISCHARGE_RATE_ADDRESS, self._rate(watts))
+
+    async def set_charge_rate(self, percent):
+        if not 0 <= percent <= 100:
+            raise ValueError("Invalid charge ceiling")
+        await self._write_storage(CHARGE_RATE_ADDRESS, round(percent * 100))
+
+    async def set_storage_power(self, key, watts):
+        modes, direction, sign = STORAGE_RATES[key]
+        before = await self._read_storage()
+        if self.storage_extended_control_mode not in modes:
+            raise RuntimeError("Battery mode changed before power command")
+        index, address = ((1, CHARGE_RATE_ADDRESS) if direction == "charge"
+                          else (2, DISCHARGE_RATE_ADDRESS))
+        raw = sign * self._rate(watts)
+        if before[index] == raw:
             return
-        await self.write_registers(unit_id=self._inverter_unit_id, address=STORAGE_CONTROL_MODE_ADDRESS, payload=[mode])
+        await self._write_storage(address, raw)
+        expected = list(before)
+        expected[index] = raw
+        if await self._read_storage() != tuple(expected):
+            raise RuntimeError("Battery power or mode readback failed")
 
-    async def set_minimum_reserve(self, minimum_reserve: float):
-        if minimum_reserve < 5:
-            _LOGGER.error(f'Attempted to set minimum reserve below 5%. Value: {minimum_reserve}')
-            return
-        minimum_reserve = round(minimum_reserve * 100)
-        await self.write_registers(unit_id=self._inverter_unit_id, address=MINIMUM_RESERVE_ADDRESS, payload=[minimum_reserve])
-
-    async def set_discharge_rate_w(self, discharge_rate_w):
-        if discharge_rate_w > self.max_discharge_rate_w:
-            discharge_rate = 100
-        elif discharge_rate_w < self.max_discharge_rate_w * -1:
-            discharge_rate = -100
-        else:
-            discharge_rate = discharge_rate_w / self.max_discharge_rate_w * 100
-        await self.set_discharge_rate(discharge_rate)
-
-    async def set_discharge_rate(self, discharge_rate):
-        if discharge_rate < 0:
-            discharge_rate = int(65536 + (discharge_rate * 100))
-        else:
-            discharge_rate = int(round(discharge_rate * 100))
-        await self.write_registers(unit_id=self._inverter_unit_id, address=DISCHARGE_RATE_ADDRESS, payload=[discharge_rate])
-
-    async def set_charge_rate_w(self, charge_rate_w):
-        if charge_rate_w > self.max_charge_rate_w:
-            charge_rate = 100
-        elif charge_rate_w < self.max_charge_rate_w * -1:
-            charge_rate = -100
-        else:
-            charge_rate = charge_rate_w / self.max_charge_rate_w * 100
-        await self.set_charge_rate(charge_rate)
-
-    async def set_grid_charge_power(self, value):
-        if self.storage_extended_control_mode == 4:
-            await self.set_discharge_rate_w(value * -1)
-            self.data['grid_charge_power'] = value
-        else:
-            return
-
-    async def set_grid_discharge_power(self, value):
-        if self.storage_extended_control_mode == 5:
-            await self.set_charge_rate_w(value * -1)
-            self.data['grid_discharge_power'] = value
-        else:
-            return
-        
-    async def set_charge_limit(self, value):
-        if self.storage_extended_control_mode in [1,3,6]:
-            # only change when charge limit is used
-            await self.set_charge_rate_w(value * -1)
-            self.data['charge_limit'] = value
-        elif self.storage_extended_control_mode in [4,5,7]:
-            return
-        elif self.storage_extended_control_mode in [0,2]:
-            return
-
-    async def set_discharge_limit(self, value):
-        if self.storage_extended_control_mode in [2,3,7]:
-            # only change when discharge limit is used
-            await self.set_discharge_rate_w(value)
-            self.data['discharge_limit'] = value
-        elif self.storage_extended_control_mode in [4,5,6]:
-            return
-        elif self.storage_extended_control_mode in [0,1]:
-            return
-
-    async def set_charge_rate(self, charge_rate):
-        if charge_rate < 0:
-            charge_rate =  int(65536 + (charge_rate * 100))
-        else:
-            charge_rate = int(round(charge_rate * 100))
-        await self.write_registers(unit_id=self._inverter_unit_id, address=CHARGE_RATE_ADDRESS, payload=[charge_rate])
-
-    async def change_settings(self, mode, charge_limit, discharge_limit, grid_charge_power=0, grid_discharge_power=0, minimum_reserve=None):
-        await self.set_storage_control_mode(mode)
-        await self.set_charge_rate(charge_limit)
-        await self.set_discharge_rate(discharge_limit)
-        self.data['charge_limit'] = charge_limit
-        if self.storage_extended_control_mode == 4:
-            self.data['discharge_limit'] = 0
-        else:
-            self.data['discharge_limit'] = discharge_limit
-        if self.storage_extended_control_mode == 5:
-            self.data['charge_limit'] = 0
-        else:
-            self.data['charge_limit'] = charge_limit
-        self.data['grid_charge_power'] = grid_charge_power
-        self.data['grid_discharge_power'] = grid_discharge_power
-        if not minimum_reserve is None:
-            await self.set_minimum_reserve(minimum_reserve)
-        
-    async def restore_defaults(self):
-        await self.change_settings(mode=0, charge_limit=100, discharge_limit=100, minimum_reserve=7)
-        _LOGGER.info(f"restored defaults")
-
-    async def set_auto_mode(self):
-        await self.change_settings(mode=0, charge_limit=100, discharge_limit=100)
-        self.storage_extended_control_mode = 0
-        _LOGGER.info(f"Auto mode")
-
-    async def set_charge_mode(self):
-        await self.change_settings(mode=1, charge_limit=100, discharge_limit=100)
-        self.storage_extended_control_mode = 1
-        _LOGGER.info(f"Set charge mode")
-  
-    async def set_discharge_mode(self):
-        await self.change_settings(mode=2, charge_limit=100, discharge_limit=100)
-        self.storage_extended_control_mode = 2
-        _LOGGER.info(f"Set discharge mode")
-
-    async def set_charge_discharge_mode(self):
-        await self.change_settings(mode=3, charge_limit=100, discharge_limit=100)
-        self.storage_extended_control_mode = 3
-        _LOGGER.info(f"Set charge/discharge mode.")
-
-    async def set_grid_charge_mode(self):
-        grid_charge_power = 0
-        discharge_rate = grid_charge_power * -1
-        await self.change_settings(mode=2, charge_limit=100, discharge_limit=discharge_rate, grid_charge_power=grid_charge_power)
-        self.storage_extended_control_mode = 4
-        _LOGGER.info(f"Forced charging at {grid_charge_power}")
-
-    async def set_grid_discharge_mode(self):
-        grid_discharge_power = 0
-        charge_rate = grid_discharge_power * -1
-        await self.change_settings(mode=1, charge_limit=charge_rate, discharge_limit=100, grid_discharge_power=grid_discharge_power)
-        self.storage_extended_control_mode = 5
-        _LOGGER.info(f"Forced discharging to grid {grid_discharge_power}")
-
-    async def set_block_discharge_mode(self):
-        charge_rate = 100
-        await self.change_settings(mode=3, charge_limit=charge_rate, discharge_limit=0)
-        self.storage_extended_control_mode = 6
-        _LOGGER.info(f"blocked discharging")
-
-    async def set_block_charge_mode(self):
-        discharge_rate = 100
-        await self.change_settings(mode=3, charge_limit=0, discharge_limit=discharge_rate)
-        self.storage_extended_control_mode = 7
-        _LOGGER.info(f"Block charging at {discharge_rate}")
-
-    async def set_calibrate_mode(self):
-        await self.change_settings(mode=2, charge_limit=100, discharge_limit=-100, grid_charge_power=100)
-        self.storage_extended_control_mode = 8
-        _LOGGER.info(f"Auto mode")
+    async def set_mode(self, mode):
+        if mode not in STORAGE_MODES:
+            raise ValueError("Unsupported battery mode")
+        current, charge, discharge = await self._read_storage()
+        target, new_charge, new_discharge = STORAGE_MODES[mode]
+        # Release forced power first when returning to automatic operation.
+        if current and not target:
+            await self.set_storage_control_mode(0)
+        if charge != new_charge:
+            await self._write_storage(CHARGE_RATE_ADDRESS, new_charge)
+        if discharge != new_discharge:
+            await self._write_storage(DISCHARGE_RATE_ADDRESS, new_discharge)
+        if target and current != target:
+            if (charge, discharge) != (new_charge, new_discharge):
+                if await self._read_storage() != (current, new_charge, new_discharge):
+                    raise RuntimeError("Battery limits not confirmed before mode change")
+            await self.set_storage_control_mode(target)
+        # Zero grid power and a block have identical registers. Preserve the
+        # requested label only when subsequent readback confirms those bits.
+        previous = self.storage_extended_control_mode
+        self.storage_extended_control_mode = mode
+        try:
+            actual = await self._read_storage()
+        except (Exception, asyncio.CancelledError):
+            self.storage_extended_control_mode = previous
+            raise
+        if actual != STORAGE_MODES[mode]:
+            raise RuntimeError("Battery mode readback failed")
 
     async def set_pv_limit_enabled(self, enabled: bool):
         """Enable or disable inverter active power (PV) limiting."""

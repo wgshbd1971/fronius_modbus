@@ -10,6 +10,7 @@ from homeassistant.components.number import (
 )
 
 from .hub import Hub
+from .storage_control import STORAGE_RATES
 from .base import FroniusModbusBaseEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -87,25 +88,6 @@ class FroniusModbusNumber(FroniusModbusBaseEntity, NumberEntity):
     def native_value(self) -> float | None:
         """Return the current value in watts."""
 
-        if self._key == "discharge_limit":
-            value = self._hub.data.get(self._key)
-            if value is None:
-                return None
-            max_rate = self._hub.max_discharge_rate_w or 10000
-            # Only convert when value is percent (Fronius reports 0–100)
-            return round(value / 100.0 * max_rate, 0) if value <= 100 else value
-
-        if self._key == "charge_limit":
-            value = self._hub.data.get(self._key)
-            if value is None:
-                return None
-            max_rate = self._hub.max_charge_rate_w or 10000
-            # Only convert when value is percent (Fronius reports 0–100)
-            return round(value / 100.0 * max_rate, 0) if value <= 100 else value
-
-        # Storage data can be briefly absent while the integration starts.
-        # Returning None keeps the entity unavailable until the first good read
-        # instead of aborting entity setup with a KeyError.
         return self._hub.data.get(self._key)
 
     async def async_set_native_value(self, value: float) -> None:
@@ -113,14 +95,8 @@ class FroniusModbusNumber(FroniusModbusBaseEntity, NumberEntity):
 
         if self._key == 'minimum_reserve':
             await self._hub.set_minimum_reserve(value)
-        elif self._key == 'charge_limit':
-            await self._hub.set_charge_limit(value)
-        elif self._key == 'discharge_limit':
-            await self._hub.set_discharge_limit(value)
-        elif self._key == 'grid_charge_power':
-            await self._hub.set_grid_charge_power(value)
-        elif self._key == 'grid_discharge_power':
-            await self._hub.set_grid_discharge_power(value)
+        elif self._key in STORAGE_RATES:
+            await self._hub.set_storage_power(self._key, value)
         elif self._key == 'pv_output_limit_w':
             await self._hub.set_pv_output_limit_w(value)
         elif self._key == 'WMaxLimPct':
@@ -138,12 +114,4 @@ class FroniusModbusNumber(FroniusModbusBaseEntity, NumberEntity):
             return True
         if self._key in ('pv_output_limit_w', 'WMaxLimPct'):
             return self._hub.pv_control_configured
-        if self._key == 'charge_limit' and self._hub.storage_extended_control_mode in [1,3,6]:
-            return True
-        if self._key == 'discharge_limit' and self._hub.storage_extended_control_mode in [2,3,7]:
-            return True
-        if self._key == 'grid_charge_power' and self._hub.storage_extended_control_mode in [4]:
-            return True
-        if self._key == 'grid_discharge_power' and self._hub.storage_extended_control_mode in [5]:
-            return True
-        return False
+        return self._hub.storage_extended_control_mode in STORAGE_RATES[self._key][0]
