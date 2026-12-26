@@ -13,10 +13,10 @@ from packaging.version import Version
 from homeassistant.core import callback
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.core import HomeAssistant
-from aiohttp import ClientError, ClientSession
+from aiohttp import ClientSession
 
 from .froniusmodbusclient import FroniusModbusClient
-from .froniusrestclient import FroniusRestClient, FroniusRestError, soft_export_limit_w
+from .froniusrestclient import FroniusRestClient, soft_export_limit_w
 
 from .const import (
     DOMAIN,
@@ -48,7 +48,8 @@ class Hub:
         self._name = name
 
         self._id = f"{name.lower()}_{host.lower().replace('.', '')}"
-        self.online = True        
+        self.online = False
+        self._samples = {}
 
         self._client = FroniusModbusClient(host=host, port=port, inverter_unit_id=inverter_unit_id, meter_unit_ids=meter_unit_ids, timeout=max(3, (scan_interval - 1)))
         self._rest_client = (
@@ -56,12 +57,16 @@ class Hub:
             if rest_session is not None and rest_username and rest_password
             else None
         )
+        self.entry = None
+        self._test_active = False
         self._normal_export_limit_w = None
         self._scan_interval = timedelta(seconds=scan_interval)
         self._next_rest_refresh = 0.0
+        self._next_mppt_probe = 0.0
         self._unsub_interval_method = None
         self._entities = []
         self._operation_lock = asyncio.Lock()
+        self._rest_lock = asyncio.Lock()
 
     def toggle_busy(func):
         @wraps(func)
@@ -178,68 +183,69 @@ class Hub:
         if not self._entities:
             return False
 
-        update_results = []
+        client = self._client
 
-        try:
-            inverter_result = await self._client.read_inverter_data()
-            update_results.append(inverter_result)
-            self.online = bool(inverter_result)
-        except Exception as e:
-            _LOGGER.exception("Error reading inverter data", exc_info=True)
-            update_results.append(False)
-            self.online = False
-
-        try:
-            update_results.append(await self._client.read_inverter_status_data())
-        except Exception as e:
-            _LOGGER.exception("Error reading inverter status data", exc_info=True)
-            update_results.append(False)
-
-        try:
-            update_results.append(await self._client.read_inverter_model_settings_data())
-        except Exception as e:
-            _LOGGER.exception("Error reading inverter model settings data", exc_info=True)
-            update_results.append(False)
-
-        try:
-            update_results.append(await self._client.read_inverter_controls_data())
-        except Exception as e:
-            _LOGGER.exception("Error reading inverter model settings data", exc_info=True)
-            update_results.append(False)
-
-        if self._client.meter_configured:
-            for meter_index, meter_address in enumerate(self._client._meter_unit_ids, start=1):
-                try:
-                    update_results.append(
-                        await self._client.read_meter_data(
-                            meter_prefix=f"m{meter_index}_", unit_id=meter_address
-                        )
-                    )
-                except Exception as e:
-                    _LOGGER.error(f"Error reading meter data {meter_address}.", exc_info=True)
-                    update_results.append(False)
-
-        if self._client.mppt_configured:
+        async def read(source, reader, **kwargs):
             try:
-                update_results.append(await self._client.read_mppt_data())
-            except Exception as e:
-                _LOGGER.exception("Error reading mptt data", exc_info=True)
-                update_results.append(False)
-        
-        if self._client.storage_configured:
-            try:
-                update_results.append(await self._client.read_inverter_storage_data())
-            except Exception as e:
-                _LOGGER.exception("Error reading inverter storage data", exc_info=True)
-                update_results.append(False)
+                ok = await reader(**kwargs)
+            except Exception:
+                _LOGGER.exception("Error reading %s", source)
+                ok = False
+            if ok:
+                self._samples[source] = time.monotonic()
+            else:
+                self._samples.pop(source, None)
+            return bool(ok)
 
+        self.online = await read("inverter", client.read_inverter_data)
+        if self.online:
+            await read("status", client.read_inverter_status_data)
+            await read("settings", client.read_inverter_model_settings_data)
+            await read("controls", client.read_inverter_controls_data)
+            if client._meter_unit_ids:
+                for index, address in enumerate(client._meter_unit_ids, 1):
+                    await read(f"m{index}", client.read_meter_data,
+                               meter_prefix=f"m{index}_", unit_id=address)
+            if client.mppt_configured or time.monotonic() >= self._next_mppt_probe:
+                self._next_mppt_probe = time.monotonic() + 300
+                if await read("mppt", client.read_mppt_data):
+                    client.mppt_configured = True
+            if client.storage_configured:
+                await read("storage", client.read_inverter_storage_data)
+        else:
+            self._samples.clear()
+        self._notify_entities()
+        return self.online
 
-        # Always notify entities so availability and successful partial reads
-        # are reflected even if one optional model failed.
-        for update_callback in self._entities:
-            update_callback()
+    def available(self, key):
+        """A successful inverter read cannot refresh a failed sub-device."""
+        if not self.online:
+            return False
+        if key.startswith(("m1_", "m2_", "m3_", "m4_", "m5_")):
+            source = key.split("_")[0]
+        elif key in ("load", "grid_status"):
+            source = "m1"
+        elif key.startswith("mppt") or key in ("pv_power", "storage_power"):
+            source = "mppt"
+        elif key in ("pv_connection", "ecp_connection", "storage_connection", "inverter_controls"):
+            source = "status"
+        elif key in ("Conn", "WMaxLim_Ena", "OutPFSet_Ena", "VArPct_Ena"):
+            source = "controls"
+        elif key == "max_power":
+            source = "settings"
+        elif key in ("control_mode", "charge_status", "max_charge", "soc", "charging_power",
+                     "discharging_power", "minimum_reserve", "grid_charging", "ext_control_mode"):
+            source = "storage"
+        else:
+            source = "inverter"
+        now = time.monotonic()
+        return all(k in self._samples and now - self._samples[k] < max(
+            30, self._scan_interval.total_seconds() * 3
+        ) for k in ("inverter", source))
 
-        return any(update_results)
+    @property
+    def has_rest(self):
+        return self._rest_client is not None
 
     async def _async_refresh_rest_data(self, force: bool = False) -> None:
         """Refresh local REST control state without polling it every scan."""
@@ -250,29 +256,32 @@ class Hub:
             return
         self._next_rest_refresh = now + REST_REFRESH_INTERVAL_SECONDS
 
-        changed = False
-        try:
-            await self._refresh_rest_export_limit()
-            changed = True
-        except (FroniusRestError, ClientError, TimeoutError) as err:
-            _LOGGER.warning("Unable to refresh native export-limit control: %s", err)
-        except (KeyError, TypeError, ValueError):
-            _LOGGER.exception("Invalid native export-limit response")
-        except Exception:  # Defensive boundary around a firmware-private API.
-            _LOGGER.exception("Unexpected native export-limit refresh error")
-
-        try:
-            await self._refresh_rest_remote_control()
-            changed = True
-        except (FroniusRestError, ClientError, TimeoutError) as err:
-            _LOGGER.warning("Unable to refresh Solar.web remote control: %s", err)
-        except (KeyError, TypeError, ValueError):
-            _LOGGER.exception("Invalid Solar.web remote-control response")
-        except Exception:  # Defensive boundary around a firmware-private API.
-            _LOGGER.exception("Unexpected Solar.web remote-control refresh error")
-
-        if changed and self._entities:
-            self._notify_entities()
+        async with self._rest_lock:
+            for source, refresh in (("export", self._refresh_rest_export_limit),
+                                    ("remote", self._refresh_rest_remote_control)):
+                try:
+                    await refresh()
+                except Exception as err:
+                    self.data.pop(f"rest_{source}_readback_unix", None)
+                    _LOGGER.warning("Unable to refresh %s control (%s)", source, type(err).__name__)
+        if self.entry and self.rest_export_control_configured:
+            options = dict(self.entry.options)
+            marker = options.get("export_limit_restore")
+            if marker and not self._test_active:
+                try:
+                    await self.set_export_limit(marker["restore"], expected_limit=marker["watts"])
+                except Exception:
+                    _LOGGER.warning("Pending export restoration failed, retrying next poll")
+                    options = dict(self.entry.options)
+                else:
+                    options = dict(self.entry.options)
+                    if options.get("export_limit_restore") == marker:
+                        options.pop("export_limit_restore", None)
+            if not options.get("normal_export_limit_w"):
+                options["normal_export_limit_w"] = self._normal_export_limit_w
+            if options != dict(self.entry.options):
+                self._hass.config_entries.async_update_entry(self.entry, options=options)
+        self._notify_entities()
 
     @toggle_busy
     async def test_connection(self) -> bool:
@@ -294,7 +303,7 @@ class Hub:
 
     @property
     def meter_configured(self):
-        return self._client.meter_configured
+        return bool(self._client._meter_unit_ids)
 
     @property
     def storage_configured(self):
@@ -334,6 +343,7 @@ class Hub:
         """Return whether authenticated native export-limit control is usable."""
         return bool(
             self._rest_client is not None
+            and 0 <= time.time() - self.data.get("rest_export_readback_unix", 0) < 150
             and self.data.get("rest_export_active") is True
             and self.data.get("rest_export_soft_enabled") is True
             and isinstance(self._normal_export_limit_w, (int, float))
@@ -347,46 +357,51 @@ class Hub:
         active_power = config["exportLimits"]["activePower"]
         soft_limit = active_power["softLimit"]
         current_limit = int(soft_export_limit_w(config))
-        reference = int(config["visualization"]["wattPeakReferenceValue"])
+        if current_limit < 0 or type(active_power["activated"]) is not bool or type(soft_limit["enabled"]) is not bool:
+            raise ValueError("Invalid export control readback")
+        self.data["rest_export_readback_unix"] = time.time()
         self.data["rest_export_active"] = bool(active_power["activated"])
         self.data["rest_export_soft_enabled"] = bool(soft_limit["enabled"])
         self.data["rest_export_limit_w"] = current_limit
-        if self._normal_export_limit_w is None and current_limit > 0:
+        if (self._normal_export_limit_w is None and current_limit > 0
+                and active_power["activated"] and soft_limit["enabled"]):
             self._normal_export_limit_w = current_limit
-        elif self._normal_export_limit_w is None and reference > 0:
-            self._normal_export_limit_w = reference
         self.data["rest_export_normal_limit_w"] = self._normal_export_limit_w
         return config
 
-    @toggle_busy
     async def set_export_limit(self, watts: int, expected_limit: int | None = None):
         """Set a grid-export ceiling without replacing the saved normal ceiling."""
-        if not self.rest_export_control_configured:
-            raise RuntimeError("Native export-limit control is unavailable")
-        if isinstance(watts, bool) or not isinstance(watts, int) or not 0 <= watts <= self._normal_export_limit_w:
-            raise ValueError("Export allowance exceeds the saved normal export limit")
-        await self._refresh_rest_export_limit()
-        if not self.rest_export_control_configured:
-            raise RuntimeError("Native export limiting is no longer enabled")
-        current = self.data["rest_export_limit_w"]
-        if expected_limit is not None and current != expected_limit:
-            return False  # Another owner changed the limit; do not overwrite it.
-        if current != watts:
-            config = await self._rest_client.async_set_soft_export_limit(watts)
-            await self._refresh_rest_export_limit(config)
+        async with self._rest_lock:
+            if not self.rest_export_control_configured:
+                raise RuntimeError("Native export-limit control is unavailable")
+            if isinstance(watts, bool) or not isinstance(watts, int) or not 0 <= watts <= self._normal_export_limit_w:
+                raise ValueError("Export allowance exceeds the saved normal export limit")
+            before = await self._refresh_rest_export_limit()
+            if not self.rest_export_control_configured:
+                raise RuntimeError("Native export limiting is no longer enabled")
+            current = self.data["rest_export_limit_w"]
+            if expected_limit is not None and current != expected_limit:
+                return False  # Another owner changed the limit; do not overwrite it.
+            if current != watts:
+                config = await self._rest_client.async_set_soft_export_limit(watts, before=before)
+                await self._refresh_rest_export_limit(config)
             self._notify_entities()
-        return True
+            return True
 
     @property
     def rest_remote_control_configured(self) -> bool:
         """Return whether Solar.web remote-control state is available."""
-        return self._rest_client is not None and isinstance(
-            self.data.get("rest_remote_control_enabled"), bool
-        )
+        return (self.has_rest and isinstance(self.data.get("rest_remote_control_enabled"), bool)
+                and 0 <= time.time() - self.data.get("rest_remote_readback_unix", 0) < 150)
 
-    async def _refresh_rest_remote_control(self):
+    async def _refresh_rest_remote_control(self, config=None):
         """Refresh Solar.web remote-control state."""
-        config = await self._rest_client.async_get_remote_control()
+        if config is None:
+            config = await self._rest_client.async_get_remote_control()
+        if any(type(config.get(key)) is not bool for key in (
+                "enableRemoteControl", "customerRemoteControlProfileActive",
+                "technicianRemoteControlProfileActive")):
+            raise ValueError("Invalid remote control readback")
         self.data["rest_remote_readback_unix"] = time.time()
         self.data["rest_remote_control_enabled"] = bool(
             config["enableRemoteControl"]
@@ -468,40 +483,24 @@ class Hub:
         await self._client.set_inverter_control_enabled(enabled)
         self._notify_entities()
 
-    @toggle_busy
     async def set_zero_export_enabled(self, enabled: bool):
-        """Switch native Smart Meter-following zero export on or off."""
-        if not self.rest_export_control_configured:
-            raise RuntimeError("Native REST export-limit control is unavailable")
-        target = 0 if enabled else int(self._normal_export_limit_w)
-        config = await self._rest_client.async_set_soft_export_limit(target)
-        await self._refresh_rest_export_limit(config)
-        self._notify_entities()
+        await self.set_export_limit(0 if enabled else self._normal_export_limit_w)
 
-    @toggle_busy
     async def set_remote_control_enabled(self, enabled: bool):
-        """Change only the Solar.web master, preserving profile choices."""
-        if not self.rest_remote_control_configured:
-            raise RuntimeError("Solar.web remote control is unavailable")
-        config = await self._rest_client.async_set_remote_control_enabled(enabled)
-        self.data["rest_remote_control_enabled"] = bool(
-            config["enableRemoteControl"]
-        )
-        self.data["rest_remote_customer_profile"] = bool(
-            config["customerRemoteControlProfileActive"]
-        )
-        self.data["rest_remote_technician_profile"] = bool(
-            config["technicianRemoteControlProfileActive"]
-        )
-        self._notify_entities()
+        async with self._rest_lock:
+            if not self.rest_remote_control_configured:
+                raise RuntimeError("Solar.web remote control is unavailable")
+            config = await self._rest_client.async_set_remote_control_enabled(enabled)
+            await self._refresh_rest_remote_control(config)
+            self._notify_entities()
 
-    @toggle_busy
     async def set_customer_profile_enabled(self, enabled: bool):
-        if not self.rest_remote_control_configured:
-            raise RuntimeError("Solar.web customer profile control is unavailable")
-        await self._rest_client.async_set_customer_profile_enabled(enabled)
-        await self._refresh_rest_remote_control()
-        self._notify_entities()
+        async with self._rest_lock:
+            if not self.rest_remote_control_configured:
+                raise RuntimeError("Solar.web customer profile control is unavailable")
+            config = await self._rest_client.async_set_customer_profile_enabled(enabled)
+            await self._refresh_rest_remote_control(config)
+            self._notify_entities()
 
     def _notify_entities(self):
         """Push locally verified control state to all entities."""

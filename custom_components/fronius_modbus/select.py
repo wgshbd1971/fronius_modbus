@@ -37,7 +37,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> None:
             )
         )
 
-    if hub.rest_export_control_configured:
+    if hub.has_rest:
         entities.append(
             FroniusRestExportSelect(
                 platform_name=ENTITY_PREFIX,
@@ -49,7 +49,6 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> None:
             )
         )
 
-    if hub.rest_remote_control_configured:
         entities.append(
             FroniusRestRemoteControlSelect(
                 platform_name=ENTITY_PREFIX,
@@ -61,7 +60,6 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> None:
             )
         )
 
-    if hub.rest_remote_control_configured:
         entities.append(FroniusRestCustomerProfileSelect(
             platform_name=ENTITY_PREFIX, hub=hub, device_info=hub.device_info_inverter,
             name="Solar.web customer VPP control", key="solarweb_customer_vpp_control",
@@ -126,7 +124,7 @@ class FroniusModbusSolarOutputSelect(FroniusModbusBaseEntity, SelectEntity):
 
     @property
     def available(self) -> bool:
-        return self._hub.online and self._hub.pv_control_configured
+        return self._hub.available("Conn") and self._hub.pv_control_configured
 
     async def async_select_option(self, option: str) -> None:
         if option not in self._attr_options:
@@ -150,7 +148,7 @@ class FroniusModbusConnectionSelect(FroniusModbusBaseEntity, SelectEntity):
     @property
     def available(self) -> bool:
         return (
-            self._hub.online
+            self._hub.available("Conn")
             and self._hub.inverter_connection_control_configured
         )
 

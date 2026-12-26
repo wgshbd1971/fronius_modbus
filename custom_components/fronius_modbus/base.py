@@ -80,6 +80,6 @@ class FroniusModbusBaseEntity:
     @property
     def available(self) -> bool:
         """Return whether the Modbus hub is online."""
-        return self._hub.online
+        return self._hub.available(self._key)
 
 

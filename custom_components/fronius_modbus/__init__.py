@@ -8,7 +8,7 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ConfigEntryNotReady
 from homeassistant.const import Platform
 
 from homeassistant.const import CONF_NAME, CONF_HOST, CONF_PORT, CONF_SCAN_INTERVAL
@@ -65,6 +65,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HubConfigEntry) -> bool:
             # Save restoration before writing, including across an HA restart.
             marker = {"watts": watts, "restore": 0}
             hass.config_entries.async_update_entry(target, options={**target.options, "export_limit_restore": marker})
+            controller._test_active = True
             owns_setting = True
             try:
                 if not await controller.set_export_limit(watts, expected_limit=0):
@@ -73,8 +74,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: HubConfigEntry) -> bool:
                 await asyncio.sleep(seconds)
             finally:
                 # Restore only our own setting; preserve a newer external command.
-                if owns_setting:
-                    await controller.set_export_limit(0, expected_limit=watts)
+                try:
+                    if owns_setting:
+                        await controller.set_export_limit(0, expected_limit=watts)
+                finally:
+                    controller._test_active = False
                 options = dict(target.options)
                 options.pop("export_limit_restore", None)
                 hass.config_entries.async_update_entry(target, options=options)
@@ -128,9 +132,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: HubConfigEntry) -> bool:
         rest_password=rest_password,
     )
     
+    try:
+        await _initialize(hass, entry)
+    except OSError as err:
+        entry.runtime_data.close()
+        raise ConfigEntryNotReady("Waiting for Fronius telemetry") from err
+    entry.runtime_data.entry = entry
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+    return True
+
+
+async def _initialize(hass, entry):
     # Preserve the real normal limit across temporary allowances and restarts.
     normal = entry.options.get("normal_export_limit_w")
-    if isinstance(normal, int) and normal > 0:
+    if type(normal) is int and normal > 0:
         entry.runtime_data._normal_export_limit_w = normal
     await entry.runtime_data.init_data()
     if entry.runtime_data.rest_export_control_configured:
@@ -138,14 +154,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: HubConfigEntry) -> bool:
         options["normal_export_limit_w"] = entry.runtime_data._normal_export_limit_w
         marker = options.pop("export_limit_restore", None)
         if marker is not None:
-            await entry.runtime_data.set_export_limit(marker["restore"], expected_limit=marker["watts"])
+            try:
+                await entry.runtime_data.set_export_limit(marker["restore"], expected_limit=marker["watts"])
+            except Exception:
+                # Keep the persistent marker for the next successful REST poll.
+                _LOGGER.warning("Pending export restoration will be retried")
+                return
         if options != dict(entry.options):
             hass.config_entries.async_update_entry(entry, options=options)
 
-    # This creates each HA object for each platform your device requires.
-    # It's done by calling the `async_setup_entry` function in each platform module.
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 
 

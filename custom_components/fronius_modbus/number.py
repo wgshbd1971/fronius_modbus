@@ -108,10 +108,8 @@ class FroniusModbusNumber(FroniusModbusBaseEntity, NumberEntity):
     @property
     def available(self) -> bool:
         """Return depending on mode."""
-        if not self._hub.online:
-            return False
         if self._key == 'minimum_reserve':
-            return True
+            return self._hub.available("soc")
         if self._key in ('pv_output_limit_w', 'WMaxLimPct'):
-            return self._hub.pv_control_configured
-        return self._hub.storage_extended_control_mode in STORAGE_RATES[self._key][0]
+            return self._hub.available("Conn") and self._hub.pv_control_configured
+        return self._hub.available("soc") and self._hub.storage_extended_control_mode in STORAGE_RATES[self._key][0]

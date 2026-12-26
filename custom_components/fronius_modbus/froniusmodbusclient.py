@@ -75,10 +75,10 @@ class FroniusModbusClient(ExtModbusClient):
             result = await self.read_device_info_data(prefix='i_', unit_id=self._inverter_unit_id)
         except Exception as e:
             _LOGGER.error(f"Error reading inverter info {self._host}:{self._port} unit id: {self._inverter_unit_id}", exc_info=True)
-            raise Exception(f"Error reading inverter info unit id: {self._inverter_unit_id}")
+            raise ConnectionError(f"Error reading inverter info unit id: {self._inverter_unit_id}")
         if result == False:
             _LOGGER.error(f"Empty inverter info {self._host}:{self._port} unit id: {self._inverter_unit_id}")
-            raise Exception(f"Empty inverter info unit id: {self._inverter_unit_id}")
+            raise ConnectionError(f"Empty inverter info unit id: {self._inverter_unit_id}")
 
         try:
             if await self.read_mppt_data():
@@ -104,8 +104,8 @@ class FroniusModbusClient(ExtModbusClient):
             except Exception as e:
                 _LOGGER.error(f"Error reading meter info unit id: {unit_id}", exc_info=True)
 
-        if await self.read_inverter_nameplate_data() == False:
-            _LOGGER.error(f"Error reading nameplate data", exc_info=True)
+        if not await self.read_inverter_nameplate_data():
+            raise ConnectionError("Inverter nameplate unavailable")
 
         # Read the inverter rating and current control state before entities are
         # created. This supplies the correct range and initial state for the
@@ -127,8 +127,6 @@ class FroniusModbusClient(ExtModbusClient):
 
         _LOGGER.debug(f"Init done. data: {self.data}")
 
-        #await self.set_active_power_control_enabled(True)
-        #await self.set_pv_limit_pct(10.0)
 
         return True
     
@@ -526,6 +524,7 @@ class FroniusModbusClient(ExtModbusClient):
         self.data[meter_prefix + "power"] = acpower
 
         if meter_prefix == 'm1_':
+            self.data['load'] = None
             inverter_acpower = self.data.get('acpower')
             if not acpower is None and not inverter_acpower is None:
                 if self.is_numeric(acpower) and self.is_numeric(inverter_acpower):

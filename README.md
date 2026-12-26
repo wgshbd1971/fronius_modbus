@@ -70,7 +70,9 @@ technician username and password. When supplied, it validates the local REST
 control endpoints. A **Grid export control** select is added when the inverter's
 Power Control and Soft Export Limit settings are enabled. **Zero export** sets
 the inverter's Smart Meter-following export limit to `0 W`; **Normal export**
-restores the positive limit that was active before curtailment. This control
+restores the saved positive limit. If first installed at zero with no saved
+limit, export control stays unavailable until a positive, enabled limit is
+observed. The PV rating is never used to infer a permitted export ceiling. This control
 uses the inverter's local REST configuration API because the SunSpec
 `WMaxLimPct` register limits total inverter output rather than grid export.
 

@@ -15,10 +15,10 @@ def functions(file,names,globals):
 class Wire:
  def __init__(self,limit=0):self.limit=limit;self.writes=[]
  async def async_get_power_limits(self):return {'exportLimits':{'activePower':{'activated':True,'softLimit':{'enabled':True,'powerLimit':self.limit}}},'visualization':{'wattPeakReferenceValue':10000}}
- async def async_set_soft_export_limit(self,watts):self.writes.append(watts);self.limit=watts;return await self.async_get_power_limits()
+ async def async_set_soft_export_limit(self,watts,*,before=None):self.writes.append(watts);self.limit=watts;return await self.async_get_power_limits()
 def hub(limit=0,normal=10000):
  names={'_refresh_rest_export_limit','set_export_limit','set_zero_export_enabled'}
- n=functions('hub.py',names,{'soft_export_limit_w':rest.soft_export_limit_w});h=types.SimpleNamespace(data={},_normal_export_limit_w=normal,_rest_client=Wire(limit),rest_export_control_configured=True,_notify_entities=Mock())
+ n=functions('hub.py',names,{'soft_export_limit_w':rest.soft_export_limit_w,'time':__import__('time')});h=types.SimpleNamespace(data={},_rest_lock=asyncio.Lock(),_normal_export_limit_w=normal,_rest_client=Wire(limit),rest_export_control_configured=True,_notify_entities=Mock())
  for k in names:setattr(h,k,types.MethodType(n[k],h))
  return h
 
@@ -77,8 +77,8 @@ class LimitTests(unittest.IsolatedAsyncioTestCase):
   await h.set_export_limit(0,expected_limit=100);self.assertEqual(h._rest_client.writes,[0])
  async def test_first_native_normal_value_is_captured(self):
   h=hub(7000,normal=None);await h._refresh_rest_export_limit();self.assertEqual(h._normal_export_limit_w,7000)
- async def test_zero_startup_uses_existing_reference_fallback(self):
-  h=hub(0,normal=None);await h._refresh_rest_export_limit();self.assertEqual(h._normal_export_limit_w,10000)
+ async def test_zero_startup_never_infers_export_from_pv_rating(self):
+  h=hub(0,normal=None);await h._refresh_rest_export_limit();self.assertIsNone(h._normal_export_limit_w)
  async def test_no_export_above_normal_or_invalid_values(self):
   h=hub(normal=5000)
   for n in [-1,5001,True,1.5,float('nan')]:
@@ -144,12 +144,9 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
   e=types.SimpleNamespace(runtime_data=h,options={'normal_export_limit_w':normal,**({'export_limit_restore':marker} if marker else {})})
   def update(e,options):e.options=options
   manager=types.SimpleNamespace(async_update_entry=Mock(side_effect=update));hass=types.SimpleNamespace(config_entries=manager)
-  tree=ast.parse((ROOT/'__init__.py').read_text());f=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='async_setup_entry')
-  start=next(i for i,n in enumerate(f.body) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='normal' for t in n.targets))
-  end=next(i for i in range(start,len(f.body)) if isinstance(f.body[i],ast.Expr) and isinstance(f.body[i].value,ast.Await) and isinstance(f.body[i].value.value,ast.Call) and isinstance(f.body[i].value.value.func,ast.Attribute) and f.body[i].value.value.func.attr=='async_forward_entry_setups')
-  f.name='recover';f.body=f.body[start:end];f.decorator_list=[]
-  g={'hass':hass,'entry':e};exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ImportFrom(module='__future__',names=[ast.alias(name='annotations')],level=0),f],type_ignores=[])),'startup','exec'),g)
-  await g['recover'](hass,e);return h,e
+  recover = functions('__init__.py', {'_initialize'}, {'_LOGGER':Mock()})['_initialize']
+  await recover(hass,e)
+  return h,e
  async def test_pending_100w_restores_zero_after_ha_restart(self):
   h,e=await self.setup_recovery(100,marker={'watts':100,'restore':0})
   self.assertEqual(h._rest_client.limit,0);self.assertEqual(h._normal_export_limit_w,7000);self.assertNotIn('export_limit_restore',e.options)
@@ -158,8 +155,9 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
   self.assertEqual(h._rest_client.writes,[]);self.assertEqual(h._rest_client.limit,7000);self.assertNotIn('export_limit_restore',e.options)
  async def test_failed_restart_restore_keeps_marker(self):
   original=Wire.async_set_soft_export_limit
-  async def fail(self,watts):raise RuntimeError('unavailable')
+  async def fail(self,watts,**kwargs):raise RuntimeError('unavailable')
   with patch.object(Wire,'async_set_soft_export_limit',fail):
-   with self.assertRaises(RuntimeError):await self.setup_recovery(100,marker={'watts':100,'restore':0})
+   h,e=await self.setup_recovery(100,marker={'watts':100,'restore':0})
+   self.assertEqual(e.options['export_limit_restore']['watts'],100)
 
 if __name__=='__main__':unittest.main()

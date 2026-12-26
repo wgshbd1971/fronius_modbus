@@ -61,7 +61,7 @@ class ExtModbusClient:
                 break
 
         if not self._client.connected:
-            raise Exception(f"Failed to connect to {self._host}:{self._port} retries: {retries}")
+            raise ConnectionError(f"Failed to connect to {self._host}:{self._port} retries: {retries}")
         _LOGGER.debug("successfully connected to %s:%s", self._client.comm_params.host, self._client.comm_params.port)
         return True
     
@@ -164,15 +164,6 @@ class ExtModbusClient:
             retries=retries,
         )
         if data is None:
-            return None
-        if data.isError():
-            _LOGGER.error(
-                "error reading register: %s count: %s unit id: %s error: %s",
-                address,
-                count,
-                unit_id,
-                data,
-            )
             return None
         return data.registers
 

@@ -37,6 +37,8 @@ def soft_export_limit_w(config: dict[str, Any]) -> float:
             if "exportLimit" in active_power
             else active_power["softLimit"]["powerLimit"]
         )
+        if isinstance(value, bool) or not float(value).is_integer() or float(value) < 0:
+            raise ValueError("Invalid watt limit")
         return float(value)
     except (KeyError, TypeError, ValueError) as err:
         raise FroniusRestError("Soft export limit is missing or invalid") from err
@@ -220,11 +222,12 @@ class FroniusRestClient:
         """Change optional customer/VPP control, preserving regulatory control."""
         return await self._set_cloud_flag("customerRemoteControlProfileActive", enabled)
 
-    async def async_set_soft_export_limit(self, watts: int) -> dict[str, Any]:
+    async def async_set_soft_export_limit(self, watts: int, *, before=None) -> dict[str, Any]:
         """Set and verify the native Smart Meter-following soft export limit."""
         if watts < 0:
             raise ValueError("Export limit cannot be negative")
-        before = await self.async_get_power_limits()
+        if before is None:
+            before = await self.async_get_power_limits()
         soft_export_limit_w(before)
         if "exportLimit" in before["exportLimits"]["activePower"]:
             key = "exportLimit"
